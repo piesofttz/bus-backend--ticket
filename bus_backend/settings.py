@@ -114,6 +114,17 @@ OTP_EXPIRY_HOURS = int(os.environ.get('OTP_EXPIRY_HOURS', '12'))
 OTP_EXPIRY_MINUTES = int(os.environ.get('OTP_EXPIRY_MINUTES', str(OTP_EXPIRY_HOURS * 60)))
 OTP_MAX_ATTEMPTS = int(os.environ.get('OTP_MAX_ATTEMPTS', '5'))
 
+# Selcom / Wallet settings
+SELCOM_BASE_URL = os.environ.get('SELCOM_BASE_URL', 'https://apigw.selcommobile.com')
+SELCOM_API_KEY = os.environ.get('SELCOM_API_KEY', '')
+SELCOM_API_SECRET = os.environ.get('SELCOM_API_SECRET', '')
+SELCOM_VENDOR = os.environ.get('SELCOM_VENDOR', '')
+SELCOM_PIN = os.environ.get('SELCOM_PIN', '')
+SELCOM_COLLECTION_PATH = os.environ.get('SELCOM_COLLECTION_PATH', '/v1/wallet/pushussd')
+SELCOM_COLLECTION_UTILITYREF = os.environ.get('SELCOM_COLLECTION_UTILITYREF', 'BUS_TICKET_FEE')
+SELCOM_TIMEOUT = int(os.environ.get('SELCOM_TIMEOUT', '30'))
+AGENT_TICKET_FEE = os.environ.get('AGENT_TICKET_FEE', '400.00')
+
 from datetime import timedelta  # noqa: E402
 
 SIMPLE_JWT = {

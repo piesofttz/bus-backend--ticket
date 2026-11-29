@@ -2,6 +2,9 @@ from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
 
 from .views import (
+    AgentWalletBalanceView,
+    AgentWalletDepositView,
+    AgentWalletTransactionsView,
     AllBusListView,
     BookingCreateView,
     BookingDetailView,
@@ -37,4 +40,7 @@ urlpatterns = [
     path('bookings/create/', BookingCreateView.as_view(), name='booking-create'),
     path('bookings/<int:pk>/', BookingDetailView.as_view(), name='booking-detail'),
     path('bookings/<int:pk>/receipt/', BookingReceiptPDFView.as_view(), name='booking-receipt'),
+    path('wallet/deposit/', AgentWalletDepositView.as_view(), name='wallet-deposit'),
+    path('wallet/balance/', AgentWalletBalanceView.as_view(), name='wallet-balance'),
+    path('wallet/transactions/', AgentWalletTransactionsView.as_view(), name='wallet-transactions'),
 ]

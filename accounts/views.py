@@ -17,8 +17,9 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from xhtml2pdf import pisa
 
-from .models import Booking, Bus, OTP, Profile, Route, Seat
+from .models import AgentWallet, Booking, Bus, OTP, Profile, Route, Seat, WalletTransaction
 from .serializers import (
+    AgentWalletSerializer,
     BookingSerializer,
     BusSerializer,
     LoginSerializer,
@@ -27,8 +28,11 @@ from .serializers import (
     RouteSerializer,
     SeatSerializer,
     UserSerializer,
+    WalletDepositSerializer,
+    WalletTransactionSerializer,
 )
 from .utils import normalize_phone_number
+from .wallet import TICKET_FEE_AMOUNT, deduct_ticket_fee, deposit_to_wallet, get_wallet_by_phone, get_or_create_wallet_for_user
 
 
 @extend_schema(
@@ -514,12 +518,34 @@ class BookingCreateView(APIView):
         tags=['Bookings'],
     )
     def post(self, request):
-        data = request.data.copy()
-        data['user'] = request.user.id
-        serializer = BookingSerializer(data=data)
+        serializer = BookingSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        serializer.save(user=request.user)
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+        try:
+            from django.db import transaction as db_transaction
+            with db_transaction.atomic():
+                booking = serializer.save(user=request.user)
+                wallet, fee_tx, collection_tx, selcom_result = deduct_ticket_fee(
+                    user=request.user,
+                    booking=booking,
+                )
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({'error': f'Booking failed: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        response_data = BookingSerializer(booking).data
+        response_data['wallet'] = {
+            'phone_number': wallet.phone_number,
+            'balance': str(wallet.balance),
+            'ticket_fee_deducted': str(TICKET_FEE_AMOUNT),
+            'selcom_collection': {
+                'status': 'submitted' if selcom_result.get('success') else selcom_result.get('status', 'failed'),
+                'message': selcom_result.get('message', ''),
+                'reference': str(selcom_result.get('raw', {}).get('reference', '')),
+            },
+        }
+        return Response(response_data, status=status.HTTP_201_CREATED)
 
 
 class BookingListView(APIView):
@@ -613,9 +639,96 @@ class BookingReceiptPDFView(APIView):
         return response
 
 
+class AgentWalletDepositView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary='Deposit to Agent Wallet',
+        description='Store money in the authenticated agent wallet. Phone number must be the agent +255 phone number. Amount is stored in the database.',
+        request=WalletDepositSerializer,
+        responses={200: AgentWalletSerializer},
+        tags=['Wallet'],
+    )
+    def post(self, request):
+        serializer = WalletDepositSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        phone_number = serializer.validated_data['phone_number']
+        amount = serializer.validated_data['amount']
+
+        try:
+            wallet, tx = deposit_to_wallet(
+                user=request.user,
+                phone_number=phone_number,
+                amount=amount,
+                description='Agent wallet deposit',
+            )
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({'error': f'Could not deposit to wallet: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({
+            'message': 'Money stored in wallet successfully.',
+            'wallet': AgentWalletSerializer(wallet).data,
+            'transaction': WalletTransactionSerializer(tx).data,
+        }, status=status.HTTP_200_OK)
+
+
+class AgentWalletBalanceView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary='Get Agent Wallet Balance by Phone Number',
+        description='Get wallet balance and recent transactions by agent phone number (must start with +255).',
+        parameters=[
+            OpenApiParameter(name='phone_number', type=str, description='Agent phone number, e.g. +255674303431', required=True),
+        ],
+        responses={200: AgentWalletSerializer, 404: {'type': 'object', 'properties': {'error': {'type': 'string'}}}},
+        tags=['Wallet'],
+    )
+    def get(self, request):
+        phone_number = request.query_params.get('phone_number', '').strip()
+        if not phone_number:
+            return Response({'error': 'phone_number query parameter is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        wallet, normalized = get_wallet_by_phone(phone_number)
+        if not normalized or not normalized.startswith('+255'):
+            return Response({'error': 'Invalid phone number. Use a +255 phone number.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not wallet:
+            return Response({
+                'phone_number': normalized,
+                'balance': '0.00',
+                'message': 'No wallet found for this phone number.',
+                'transactions': [],
+            }, status=status.HTTP_404_NOT_FOUND)
+
+        data = AgentWalletSerializer(wallet).data
+        data['message'] = 'Wallet balance retrieved successfully.'
+        return Response(data, status=status.HTTP_200_OK)
+
+
+class AgentWalletTransactionsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary='Get My Wallet Transactions',
+        description='Get wallet transactions for the authenticated agent.',
+        responses={200: WalletTransactionSerializer(many=True)},
+        tags=['Wallet'],
+    )
+    def get(self, request):
+        try:
+            wallet = get_or_create_wallet_for_user(request.user)
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        txs = wallet.transactions.all()
+        return Response(WalletTransactionSerializer(txs, many=True).data)
+
+
 @extend_schema(
     summary='Payment Callback',
     description='Provider confirms payment; booking becomes confirmed. Accepts callback from payment provider (e.g. mpesa) and marks the associated booking as confirmed.',
+
     request={
         'application/json': {
             'type': 'object',

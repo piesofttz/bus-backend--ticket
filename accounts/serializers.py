@@ -1,7 +1,7 @@
 from django.contrib.auth.models import User
 from rest_framework import serializers
 
-from .models import Booking, Bus, Profile, Route, Seat
+from .models import AgentWallet, Booking, Bus, Profile, Route, Seat, WalletTransaction
 from .utils import normalize_phone_number
 
 
@@ -150,3 +150,46 @@ class BookingSerializer(serializers.ModelSerializer):
         seat.is_available = False
         seat.save()
         return super().create(validated_data)
+
+
+class WalletDepositSerializer(serializers.Serializer):
+    phone_number = serializers.CharField()
+    amount = serializers.DecimalField(max_digits=12, decimal_places=2)
+
+    def validate_phone_number(self, value):
+        normalized = normalize_phone_number(value)
+        if not normalized:
+            raise serializers.ValidationError('Invalid phone number. Use +255XXXXXXXXX or 0XXXXXXXXX format.')
+        if not normalized.startswith('+255'):
+            raise serializers.ValidationError('Phone number must start with +255.')
+        return normalized
+
+    def validate_amount(self, value):
+        if value <= 0:
+            raise serializers.ValidationError('Amount must be greater than 0.')
+        return value
+
+
+class WalletTransactionSerializer(serializers.ModelSerializer):
+    wallet_phone_number = serializers.CharField(source='wallet.phone_number', read_only=True)
+
+    class Meta:
+        model = WalletTransaction
+        fields = [
+            'id', 'wallet_phone_number', 'transaction_type', 'amount',
+            'balance_before', 'balance_after', 'reference', 'description',
+            'status', 'booking', 'external_reference', 'metadata', 'created_at',
+        ]
+
+
+class AgentWalletSerializer(serializers.ModelSerializer):
+    user = serializers.CharField(source='user.username', read_only=True)
+    recent_transactions = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AgentWallet
+        fields = ['id', 'user', 'phone_number', 'balance', 'created_at', 'updated_at', 'recent_transactions']
+
+    def get_recent_transactions(self, obj):
+        txs = obj.transactions.all()[:10]
+        return WalletTransactionSerializer(txs, many=True).data
