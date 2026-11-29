@@ -58,12 +58,8 @@ def send_collection_to_selcom(*, transid, amount, msisdn, utilityref=None):
         'msisdn': str(msisdn).replace('+', ''),
     }
 
-    # Some Selcom endpoints may require pin; include if configured.
-    pin = getattr(settings, 'SELCOM_PIN', '')
+    # Selcom "Wallet Pull Funds (Push USSD)" docs: transid, utilityref, amount, vendor, msisdn
     signed_fields = 'transid,utilityref,amount,vendor,msisdn'
-    if pin:
-        payload['pin'] = str(pin)
-        signed_fields = 'transid,utilityref,amount,vendor,pin,msisdn'
 
     timestamp = _timestamp()
     digest = _sign(timestamp, signed_fields, payload, settings.SELCOM_API_SECRET)
@@ -91,6 +87,7 @@ def send_collection_to_selcom(*, transid, amount, msisdn, utilityref=None):
             'message': data.get('message') or data.get('result') or resp.reason,
             'raw': data,
             'http_status': resp.status_code,
+            'endpoint': url,
             'payload': payload,
         }
     except Exception as e:
@@ -99,4 +96,5 @@ def send_collection_to_selcom(*, transid, amount, msisdn, utilityref=None):
             'status': 'failed',
             'message': str(e),
             'raw': {},
+            'endpoint': url,
         }
