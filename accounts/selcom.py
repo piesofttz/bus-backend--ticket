@@ -48,7 +48,13 @@ def send_collection_to_selcom(*, transid, amount, msisdn, utilityref=None):
 
     base_url = settings.SELCOM_BASE_URL.rstrip('/')
     path = getattr(settings, 'SELCOM_COLLECTION_PATH', '/v1/wallet/pushussd')
-    url = f'{base_url}{path}'
+    if not path.startswith('/'):
+        path = '/' + path
+    # avoid double /v1 when base_url already includes /v1
+    if base_url.endswith('/v1') and path.startswith('/v1/'):
+        url = f'{base_url}{path[3:]}'
+    else:
+        url = f'{base_url}{path}'
 
     payload = {
         'transid': str(transid),
