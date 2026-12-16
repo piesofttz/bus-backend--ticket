@@ -142,16 +142,15 @@ def _send_otp_sms(phone_number, code):
             headers={'Content-Type': 'application/json'},
             timeout=30,
         )
-        print("Status Code")
-        print(resp.status_code)
-
-        print("\nStatus Txt")
-        print(resp.txt)
+        try:
+            print("Status Code", resp.status_code)
+            print("Status Txt", resp.text)
+        except Exception:
+            pass
         try:
             resp.raise_for_status()
         except Exception as e:
             print(f"Exceptional one {e}")
-            pass
         return resp.ok
     except Exception as e:
         print(f"Exceptional Two {e}")
@@ -448,7 +447,10 @@ class BusListView(APIView):
 
     @extend_schema(
         summary='Get Buses for Route',
-        description='Get all buses for a specific route by route ID. Returns a list of buses when available; if none are assigned, returns an object with route details and a message.',
+        description='Get all buses for a specific route by route ID. Returns a list of buses (empty list if none).',
+        parameters=[
+            OpenApiParameter(name='active_only', type=bool, description='If true, return only active buses (default: true)'),
+        ],
         responses={200: BusSerializer(many=True), 404: {'type': 'object', 'properties': {'error': {'type': 'string'}}}},
         tags=['Buses'],
     )
@@ -460,15 +462,11 @@ class BusListView(APIView):
                 {'error': 'Route not found.'},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        buses = Bus.objects.filter(route=route)
+        buses = Bus.objects.filter(route=route).select_related('route').order_by('departure_time', 'id')
+        active_only = request.query_params.get('active_only', '').strip().lower()
+        if active_only in ('1', 'true', 'yes'):
+            buses = buses.filter(is_active=True)
         serializer = BusSerializer(buses, many=True)
-        if not buses.exists():
-            return Response({
-                'route_id': route.id,
-                'route': str(route),
-                'buses': [],
-                'message': 'No buses are assigned to this route.',
-            }, status=status.HTTP_200_OK)
         return Response(serializer.data)
 
 
