@@ -128,10 +128,12 @@ OTP_MAX_ATTEMPTS = int(os.environ.get('OTP_MAX_ATTEMPTS', '5'))
 
 # Selcom / Wallet settings
 # Base URL may be given with or without the trailing /v1; the client handles both.
+# The values below are defaults supplied for this vendor; environment variables
+# still take precedence when set in .env / Docker.
 SELCOM_BASE_URL = os.environ.get('SELCOM_BASE_URL', 'https://apigw.selcommobile.com/v1')
-SELCOM_API_KEY = os.environ.get('SELCOM_API_KEY', '')
-SELCOM_API_SECRET = os.environ.get('SELCOM_API_SECRET', '')
-SELCOM_VENDOR = os.environ.get('SELCOM_VENDOR', '')
+SELCOM_API_KEY = os.environ.get('SELCOM_API_KEY', 'SW00268841-403deaaa6f51f5237d24b8d5e043d1de')
+SELCOM_API_SECRET = os.environ.get('SELCOM_API_SECRET', 'wuFpb9-9QevVv-XVRdiA-1xL4QB-pvC8JN-hsLcNF')
+SELCOM_VENDOR = os.environ.get('SELCOM_VENDOR', 'SW00268841')
 SELCOM_PIN = os.environ.get('SELCOM_PIN', '')
 SELCOM_COLLECTION_PATH = os.environ.get('SELCOM_COLLECTION_PATH', '/v1/wallet/pushussd')
 SELCOM_COLLECTION_UTILITYREF = os.environ.get('SELCOM_COLLECTION_UTILITYREF', 'BUS_TICKET_FEE')
