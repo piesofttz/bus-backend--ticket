@@ -9,21 +9,45 @@ from .utils import normalize_phone_number
 TICKET_FEE_AMOUNT = Decimal('400.00')
 
 
+def _normalize_wallet_phone(phone_number):
+    normalized = normalize_phone_number(phone_number)
+    if not normalized or not normalized.startswith('+255'):
+        raise ValueError('A valid +255 phone number is required to use the wallet.')
+    return normalized
+
+
+def get_or_create_wallet_for_phone(phone_number, user):
+    """Get the wallet by phone number (the wallet identity).
+
+    Falls back to the user's existing wallet if the phone has no wallet yet.
+    This avoids duplicate-key errors when a wallet with the phone already exists
+    but is linked to a different user.
+    """
+    normalized = _normalize_wallet_phone(phone_number)
+    with transaction.atomic():
+        wallet = AgentWallet.objects.select_for_update().filter(phone_number=normalized).first()
+        if wallet:
+            return wallet
+
+        user_wallet = AgentWallet.objects.select_for_update().filter(user=user).first()
+        if user_wallet:
+            user_wallet.phone_number = normalized
+            user_wallet.save(update_fields=['phone_number', 'updated_at'])
+            return user_wallet
+
+        return AgentWallet.objects.create(
+            user=user,
+            phone_number=normalized,
+            balance=Decimal('0.00'),
+        )
+
+
 def get_or_create_wallet_for_user(user):
     profile = getattr(user, 'profile', None)
     phone = normalize_phone_number(getattr(profile, 'phone_number', None)) if profile else None
     if not phone:
         raise ValueError('User must have a valid +255 phone number to use wallet.')
-
-    with transaction.atomic():
-        wallet, _ = AgentWallet.objects.select_for_update().get_or_create(
-            user=user,
-            defaults={'phone_number': phone, 'balance': Decimal('0.00')},
-        )
-        if wallet.phone_number != phone:
-            wallet.phone_number = phone
-            wallet.save(update_fields=['phone_number', 'updated_at'])
-        return wallet
+    return get_or_create_wallet_for_phone(phone, user)
 
 
 def get_wallet_by_phone(phone_number):
@@ -39,12 +63,8 @@ def get_wallet_by_phone(phone_number):
 
 @transaction.atomic
 def deposit_to_wallet(*, user, phone_number, amount, reference='', description='Wallet deposit'):
-    wallet = get_or_create_wallet_for_user(user)
-    normalized = normalize_phone_number(phone_number)
-    if not normalized or normalized != wallet.phone_number:
-        # allow depositing to own wallet by provided phone; enforce ownership
-        if normalized != wallet.phone_number:
-            raise ValueError('You can only deposit to your own wallet phone number.')
+    # The phone number identifies the wallet to top up.
+    wallet = get_or_create_wallet_for_phone(phone_number, user)
 
     amount = Decimal(str(amount))
     if amount <= 0:
