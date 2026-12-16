@@ -1,4 +1,5 @@
 from django.contrib.auth.models import User
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from .models import AgentWallet, Booking, Bus, Profile, Route, Seat, WalletTransaction
@@ -190,6 +191,7 @@ class AgentWalletSerializer(serializers.ModelSerializer):
         model = AgentWallet
         fields = ['id', 'user', 'phone_number', 'balance', 'created_at', 'updated_at', 'recent_transactions']
 
+    @extend_schema_field(WalletTransactionSerializer(many=True))
     def get_recent_transactions(self, obj):
         txs = obj.transactions.all()[:10]
         return WalletTransactionSerializer(txs, many=True).data

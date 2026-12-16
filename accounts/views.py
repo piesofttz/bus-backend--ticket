@@ -32,7 +32,15 @@ from .serializers import (
     WalletTransactionSerializer,
 )
 from .utils import normalize_phone_number
-from .wallet import TICKET_FEE_AMOUNT, deduct_ticket_fee, deposit_to_wallet, get_wallet_by_phone, get_or_create_wallet_for_user
+from .wallet import (
+    TICKET_FEE_AMOUNT,
+    confirm_wallet_topup,
+    deduct_ticket_fee,
+    deposit_to_wallet,
+    get_or_create_wallet_for_user,
+    get_wallet_by_phone,
+    request_selcom_wallet_topup,
+)
 
 
 @extend_schema(
@@ -641,10 +649,22 @@ class AgentWalletDepositView(APIView):
     permission_classes = [IsAuthenticated]
 
     @extend_schema(
-        summary='Deposit to Agent Wallet',
-        description='Store money in the authenticated agent wallet. Phone number must be the agent +255 phone number. Amount is stored in the database.',
+        summary='Top up Wallet (real money via Selcom)',
+        description=(
+            'Triggers Selcom Wallet Pull Funds (Push USSD) to the phone number. '
+            'The customer enters their PIN on the phone. The wallet balance is credited '
+            'only after Selcom confirms the payment (via callback or /wallet/deposit/status/).'
+        ),
         request=WalletDepositSerializer,
-        responses={200: AgentWalletSerializer},
+        responses={
+            200: {'type': 'object', 'properties': {
+                'message': {'type': 'string'},
+                'wallet': {'type': 'object'},
+                'transaction': {'type': 'object'},
+                'selcom': {'type': 'object'},
+            }},
+            400: {'type': 'object', 'properties': {'error': {'type': 'string'}}},
+        },
         tags=['Wallet'],
     )
     def post(self, request):
@@ -654,21 +674,88 @@ class AgentWalletDepositView(APIView):
         amount = serializer.validated_data['amount']
 
         try:
-            wallet, tx = deposit_to_wallet(
+            wallet, tx, selcom_result = request_selcom_wallet_topup(
                 user=request.user,
                 phone_number=phone_number,
                 amount=amount,
-                description='Agent wallet deposit',
             )
         except ValueError as e:
             return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
-            return Response({'error': f'Could not deposit to wallet: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': f'Could not start wallet top-up: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
+
+        selcom_data = {
+            'status': selcom_result.get('status'),
+            'message': selcom_result.get('message'),
+            'reference': selcom_result.get('reference'),
+            'transid': (tx.metadata or {}).get('transid'),
+            'http_status': selcom_result.get('http_status'),
+        }
+        if not selcom_result.get('success'):
+            return Response({
+                'error': 'Selcom top-up request failed.',
+                'selcom': selcom_data,
+                'transaction': WalletTransactionSerializer(tx).data,
+            }, status=status.HTTP_400_BAD_REQUEST)
 
         return Response({
-            'message': 'Money stored in wallet successfully.',
+            'message': 'Push USSD sent. Waiting for PIN confirmation on the phone.',
             'wallet': AgentWalletSerializer(wallet).data,
             'transaction': WalletTransactionSerializer(tx).data,
+            'selcom': selcom_data,
+        }, status=status.HTTP_200_OK)
+
+
+class AgentWalletDepositStatusView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    @extend_schema(
+        summary='Check / confirm wallet top-up',
+        description=(
+            'Query Selcom for a wallet top-up transaction and credit the wallet when confirmed. '
+            'Use the transid returned by the deposit endpoint.'
+        ),
+        parameters=[
+            OpenApiParameter(name='transid', type=str, description='Transaction ID returned by the deposit endpoint', required=False),
+            OpenApiParameter(name='reference', type=str, description='Selcom reference', required=False),
+        ],
+        responses={
+            200: {'type': 'object', 'properties': {
+                'message': {'type': 'string'},
+                'credited': {'type': 'boolean'},
+                'wallet': {'type': 'object'},
+            }},
+            400: {'type': 'object', 'properties': {'error': {'type': 'string'}}},
+            404: {'type': 'object', 'properties': {'error': {'type': 'string'}}},
+        },
+        tags=['Wallet'],
+    )
+    def get(self, request):
+        transid = request.query_params.get('transid', '').strip()
+        reference = request.query_params.get('reference', '').strip()
+        if not transid and not reference:
+            return Response(
+                {'error': 'transid or reference query parameter is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            wallet, credited = confirm_wallet_topup(
+                transid=transid or None,
+                reference=reference or None,
+            )
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not wallet:
+            return Response(
+                {'error': 'Pending wallet top-up not found.'},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        return Response({
+            'message': 'Wallet credited.' if credited else 'Top-up not confirmed yet.',
+            'credited': credited,
+            'wallet': AgentWalletSerializer(wallet).data,
         }, status=status.HTTP_200_OK)
 
 
@@ -758,6 +845,25 @@ def payment_callback_view(request, provider):
     data = request.data or {}
     booking_id = data.get('booking_id')
     ticket_number = data.get('ticket_number')
+
+    # Selcom C2B notification for a wallet top-up has no booking attached.
+    if not booking_id and not ticket_number:
+        wallet_transid = data.get('transid') or data.get('reference')
+        if wallet_transid:
+            try:
+                wallet, credited = confirm_wallet_topup(
+                    transid=str(data.get('transid')) if data.get('transid') else None,
+                    reference=str(wallet_transid),
+                    result=data,
+                )
+            except ValueError:
+                wallet, credited = None, False
+            if wallet:
+                return Response({
+                    'message': 'Wallet top-up confirmed.' if credited else 'Wallet top-up already processed or still pending.',
+                    'credited': credited,
+                    'wallet': AgentWalletSerializer(wallet).data,
+                }, status=status.HTTP_200_OK)
 
     booking = None
     if booking_id:

@@ -1,9 +1,10 @@
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Q
 
 from .models import AgentWallet, WalletTransaction
-from .selcom import send_collection_to_selcom
+from .selcom import generate_selcom_transid, query_selcom_transaction, send_collection_to_selcom
 from .utils import normalize_phone_number
 
 TICKET_FEE_AMOUNT = Decimal('400.00')
@@ -87,6 +88,142 @@ def deposit_to_wallet(*, user, phone_number, amount, reference='', description='
         metadata={'source': 'api'},
     )
     return locked_wallet, tx
+
+
+def request_selcom_wallet_topup(*, user, phone_number, amount):
+    """Trigger a real money pull from the phone via Selcom Push USSD.
+
+    The customer enters their PIN on the phone. Selcom's push response only
+    confirms the prompt was sent, so the wallet balance stays unchanged until
+    `confirm_wallet_topup` receives the C2B notification / status query.
+    """
+    wallet = get_or_create_wallet_for_phone(phone_number, user)
+
+    amount = Decimal(str(amount))
+    if amount <= 0:
+        raise ValueError('Amount must be greater than 0.')
+
+    transid = generate_selcom_transid('DEP')
+    result = send_collection_to_selcom(
+        transid=transid,
+        amount=amount,
+        msisdn=wallet.phone_number,
+        utilityref=transid,
+    )
+
+    with transaction.atomic():
+        locked_wallet = AgentWallet.objects.select_for_update().get(pk=wallet.pk)
+        tx = WalletTransaction.objects.create(
+            wallet=locked_wallet,
+            transaction_type='deposit',
+            amount=amount,
+            balance_before=locked_wallet.balance,
+            balance_after=locked_wallet.balance,
+            reference=f'SELCOM-{transid}',
+            description='Selcom wallet top-up - waiting for PIN confirmation',
+            status='pending' if result.get('success') else 'failed',
+            external_reference=str(result.get('reference') or ''),
+            metadata={
+                'transid': transid,
+                'source': 'selcom_pushussd',
+                'selcom': result,
+            },
+        )
+    return locked_wallet, tx, result
+
+
+def _selcom_confirmed(result):
+    if not result:
+        return False
+    resultcode = str(result.get('resultcode', '')).strip()
+    outcome = str(result.get('result', '')).strip().upper()
+    status = str(result.get('status', '')).strip().lower()
+    return (
+        resultcode == '000'
+        or outcome in ('SUCCESS', 'COMPLETED')
+        or status == 'success'
+    )
+
+
+def confirm_wallet_topup(*, transid=None, reference=None, result=None):
+    """Credit the wallet once Selcom confirms a pending top-up.
+
+    Returns (wallet, credited). `credited` is False if still pending, already
+    credited, or not found.
+    """
+    if not transid and not reference:
+        raise ValueError('transid or reference is required.')
+
+    transactions = WalletTransaction.objects.filter(transaction_type='deposit')
+    if transid:
+        transactions = transactions.filter(metadata__transid=str(transid))
+    else:
+        transactions = transactions.filter(
+            Q(external_reference=str(reference)) | Q(reference__icontains=str(reference))
+        )
+    tx = transactions.order_by('-id').first()
+    if not tx:
+        return None, False
+
+    if result is None:
+        # Selcom may resolve the transaction by our transid or by the reference
+        # it returned in the push response. Try both.
+        query_ids = []
+        for candidate_id in (
+            transid,
+            (tx.metadata or {}).get('transid'),
+            tx.external_reference,
+        ):
+            if candidate_id and str(candidate_id) not in query_ids:
+                query_ids.append(str(candidate_id))
+
+        result = {}
+        for query_id in query_ids:
+            candidate = query_selcom_transaction(query_id)
+            if _selcom_confirmed(candidate):
+                result = candidate
+                break
+            if not result or candidate.get('http_status') == 200:
+                result = candidate
+
+        if not result:
+            return tx.wallet, False
+
+        metadata = dict(tx.metadata or {})
+        metadata['last_query'] = result
+        tx.metadata = metadata
+        tx.save(update_fields=['metadata'])
+
+    if not _selcom_confirmed(result):
+        if str(result.get('status', '')).lower() == 'failed' and tx.status == 'pending':
+            with transaction.atomic():
+                failed_tx = WalletTransaction.objects.select_for_update().get(pk=tx.pk)
+                if failed_tx.status == 'pending':
+                    failed_tx.status = 'failed'
+                    failed_tx.description = 'Selcom wallet top-up failed'
+                    failed_tx.save(update_fields=['status', 'description'])
+        return tx.wallet, False
+
+    with transaction.atomic():
+        confirmed_tx = WalletTransaction.objects.select_for_update().get(pk=tx.pk)
+        if confirmed_tx.status == 'completed':
+            return confirmed_tx.wallet, False
+
+        wallet = AgentWallet.objects.select_for_update().get(pk=confirmed_tx.wallet_id)
+        before = wallet.balance
+        wallet.balance = before + confirmed_tx.amount
+        wallet.save(update_fields=['balance', 'updated_at'])
+
+        confirmed_tx.balance_before = before
+        confirmed_tx.balance_after = wallet.balance
+        confirmed_tx.status = 'completed'
+        confirmed_tx.description = 'Selcom wallet top-up confirmed'
+        confirmed_tx.external_reference = str(result.get('reference') or confirmed_tx.external_reference)
+        confirmed_tx.save(update_fields=[
+            'balance_before', 'balance_after', 'status',
+            'description', 'external_reference',
+        ])
+    return wallet, True
 
 
 @transaction.atomic

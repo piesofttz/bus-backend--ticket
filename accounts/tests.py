@@ -1,8 +1,11 @@
+from decimal import Decimal
+from unittest.mock import patch
+
 from django.contrib.auth.models import User
 from django.test import TestCase
 from rest_framework.test import APIClient
 
-from .models import Bus, Profile, Route, Seat
+from .models import AgentWallet, Bus, Profile, Route, Seat, WalletTransaction
 from .utils import normalize_phone_number
 
 
@@ -132,3 +135,79 @@ class SeatOrderingTests(TestCase):
         seats = list(Seat.objects.filter(bus=bus))
         self.assertEqual(len(seats), 53)
         self.assertEqual([s.seat_number for s in seats], [str(n) for n in range(1, 54)])
+
+
+class WalletSelcomTopupTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(username='user_750303433', password='x')
+        profile = self.user.profile
+        profile.phone_number = '+255750303433'
+        profile.save()
+        self.client.force_authenticate(user=self.user)
+
+    @staticmethod
+    def _push_result():
+        return {
+            'success': True,
+            'completed': False,
+            'status': 'inprogress',
+            'message': 'Push USSD sent',
+            'reference': 'REF123456',
+            'raw': {'resultcode': '111', 'result': 'INPROGRESS'},
+            'http_status': 200,
+        }
+
+    def _deposit(self):
+        with patch('accounts.wallet.send_collection_to_selcom', return_value=self._push_result()):
+            return self.client.post('/api/auth/wallet/deposit/', {
+                'phone_number': '+255750303433',
+                'amount': '1000',
+            }, format='json')
+
+    def test_deposit_triggers_selcom_and_waits_for_confirmation(self):
+        resp = self._deposit()
+        self.assertEqual(resp.status_code, 200)
+        tx = WalletTransaction.objects.get(pk=resp.data['transaction']['id'])
+        self.assertEqual(tx.status, 'pending')
+        self.assertEqual(AgentWallet.objects.get(pk=tx.wallet_id).balance, Decimal('0.00'))
+
+    def test_selcom_callback_credits_wallet_once(self):
+        resp = self._deposit()
+        transid = resp.data['selcom']['transid']
+        callback = {
+            'transid': transid,
+            'resultcode': '000',
+            'result': 'SUCCESS',
+            'reference': 'REF123456',
+        }
+
+        first = self.client.post('/api/payments/callback/selcom/', callback, format='json')
+        self.assertEqual(first.status_code, 200)
+        self.assertTrue(first.data['credited'])
+        self.assertEqual(AgentWallet.objects.get(phone_number='+255750303433').balance, Decimal('1000.00'))
+
+        second = self.client.post('/api/payments/callback/selcom/', callback, format='json')
+        self.assertEqual(second.status_code, 200)
+        self.assertFalse(second.data['credited'])
+        self.assertEqual(AgentWallet.objects.get(phone_number='+255750303433').balance, Decimal('1000.00'))
+
+    def test_status_query_credits_wallet(self):
+        resp = self._deposit()
+        transid = resp.data['selcom']['transid']
+        confirmed = {
+            'success': True,
+            'completed': True,
+            'status': 'success',
+            'resultcode': '000',
+            'result': 'SUCCESS',
+            'reference': 'REF123456',
+            'raw': {'resultcode': '000', 'result': 'SUCCESS'},
+            'http_status': 200,
+        }
+        with patch('accounts.wallet.query_selcom_transaction', return_value=confirmed):
+            status_resp = self.client.get('/api/auth/wallet/deposit/status/', {'transid': transid})
+
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertTrue(status_resp.data['credited'])
+        self.assertEqual(AgentWallet.objects.get(phone_number='+255750303433').balance, Decimal('1000.00'))

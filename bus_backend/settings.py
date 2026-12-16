@@ -127,13 +127,17 @@ OTP_EXPIRY_MINUTES = int(os.environ.get('OTP_EXPIRY_MINUTES', str(OTP_EXPIRY_HOU
 OTP_MAX_ATTEMPTS = int(os.environ.get('OTP_MAX_ATTEMPTS', '5'))
 
 # Selcom / Wallet settings
-SELCOM_BASE_URL = os.environ.get('SELCOM_BASE_URL', 'https://apigw.selcommobile.com')
+# Base URL may be given with or without the trailing /v1; the client handles both.
+SELCOM_BASE_URL = os.environ.get('SELCOM_BASE_URL', 'https://apigw.selcommobile.com/v1')
 SELCOM_API_KEY = os.environ.get('SELCOM_API_KEY', '')
 SELCOM_API_SECRET = os.environ.get('SELCOM_API_SECRET', '')
 SELCOM_VENDOR = os.environ.get('SELCOM_VENDOR', '')
 SELCOM_PIN = os.environ.get('SELCOM_PIN', '')
 SELCOM_COLLECTION_PATH = os.environ.get('SELCOM_COLLECTION_PATH', '/v1/wallet/pushussd')
 SELCOM_COLLECTION_UTILITYREF = os.environ.get('SELCOM_COLLECTION_UTILITYREF', 'BUS_TICKET_FEE')
+SELCOM_C2B_QUERY_PATH = os.environ.get('SELCOM_C2B_QUERY_PATH', '/v1/c2b/query-status')
+SELCOM_CASHIN_PATH = os.environ.get('SELCOM_CASHIN_PATH', '/v1/walletcashin/process')
+SELCOM_CASHIN_UTILITYCODE = os.environ.get('SELCOM_CASHIN_UTILITYCODE', 'CASHIN')
 SELCOM_TIMEOUT = int(os.environ.get('SELCOM_TIMEOUT', '30'))
 AGENT_TICKET_FEE = os.environ.get('AGENT_TICKET_FEE', '400.00')
 
@@ -152,6 +156,10 @@ SPECTACULAR_SETTINGS = {
     'DESCRIPTION': 'API for bus ticket booking system',
     'VERSION': '1.0.0',
     'SERVE_INCLUDE_SCHEMA': False,
+    'ENUM_NAME_OVERRIDES': {
+        'BookingStatusEnum': 'accounts.models.Booking.STATUS_CHOICES',
+        'WalletTransactionStatusEnum': 'accounts.models.WalletTransaction.STATUS_CHOICES',
+    },
 }
 
 CORS_ALLOW_ALL_ORIGINS = True
