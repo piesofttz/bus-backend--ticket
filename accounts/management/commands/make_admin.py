@@ -1,6 +1,8 @@
 from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand
 
+from accounts.utils import normalize_phone_number
+
 
 class Command(BaseCommand):
     help = 'Create or update admin user with username=admin, password=1'
@@ -16,7 +18,7 @@ class Command(BaseCommand):
 
         from accounts.models import Profile
         profile, _ = Profile.objects.get_or_create(user=user)
-        profile.phone_number = '0712345678'
+        profile.phone_number = normalize_phone_number('0712345678')
         profile.location = 'Dar es Salaam'
         profile.nida_number = '123456789'
         profile.save()

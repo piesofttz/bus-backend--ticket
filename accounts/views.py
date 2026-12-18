@@ -117,6 +117,10 @@ def user_view(request):
     return Response(UserSerializer(request.user).data)
 
 
+def _sms_configured():
+    return bool(getattr(settings, 'SMS_API_URL', '') or '')
+
+
 def _send_otp_sms(phone_number, code):
     """Send OTP via configured SMS API."""
     sms_url = getattr(settings, 'SMS_API_URL', '') or ''
@@ -141,6 +145,8 @@ def _send_otp_sms(phone_number, code):
     ]
 
     if not sms_url:
+        # Local development fallback: no SMS provider configured.
+        print(f"[DEV] SMS is not configured. OTP for {phone_number} is {code}", flush=True)
         return False
 
     try:
@@ -176,6 +182,8 @@ def _send_otp_sms(phone_number, code):
             'expires_in_minutes': {'type': 'integer'},
             'expires_in_hours': {'type': 'integer'},
             'reuse_existing': {'type': 'boolean'},
+            'sms_sent': {'type': 'boolean'},
+            'otp': {'type': 'string', 'description': 'Only returned when DEBUG=True and no SMS provider is configured'},
         }},
         400: {'type': 'object', 'properties': {'error': {'type': 'string'}}},
     },
@@ -194,13 +202,20 @@ def otp_request_view(request):
     if existing_otp and existing_otp.expires_at > now:
         remaining = existing_otp.expires_at - now
         remaining_minutes = int(remaining.total_seconds() // 60)
-        return Response({
+        data = {
             'message': 'Using existing OTP. This OTP remains valid for 12 hours.',
             'phone_number': phone_number,
             'expires_in_minutes': remaining_minutes,
             'expires_in_hours': int(getattr(settings, 'OTP_EXPIRY_HOURS', 12)),
             'reuse_existing': True,
-        }, status=status.HTTP_200_OK)
+        }
+        if settings.DEBUG and not _sms_configured():
+            data['otp'] = existing_otp.code
+            data['message'] = (
+                'Using existing OTP. SMS is not configured, so the OTP is returned '
+                'in this response for local testing.'
+            )
+        return Response(data, status=status.HTTP_200_OK)
 
     otp_length = getattr(settings, 'OTP_LENGTH', 6)
     code = ''.join([str(random.randint(0, 9)) for _ in range(int(otp_length))])
@@ -209,15 +224,23 @@ def otp_request_view(request):
 
     otp = OTP.objects.create(phone_number=phone_number, code=code, expires_at=expires_at)
 
-    _send_otp_sms(phone_number, code)
+    sent = _send_otp_sms(phone_number, code)
 
-    return Response({
+    data = {
         'message': 'OTP sent to your phone number.',
         'phone_number': phone_number,
         'expires_in_minutes': expiry_hours * 60,
         'expires_in_hours': expiry_hours,
         'reuse_existing': False,
-    }, status=status.HTTP_200_OK)
+        'sms_sent': sent,
+    }
+    if settings.DEBUG and not _sms_configured():
+        data['otp'] = code
+        data['message'] = (
+            'SMS is not configured. The OTP is returned in this response and printed '
+            'in the server console for local testing.'
+        )
+    return Response(data, status=status.HTTP_200_OK)
 
 
 @extend_schema(
@@ -360,7 +383,8 @@ def register_view(request):
 
 
 class RouteListView(APIView):
-    permission_classes = [IsAuthenticated]
+    # Route catalogue is public so clients can browse before logging in.
+    permission_classes = [AllowAny]
 
     @extend_schema(
         summary='Search Routes',
@@ -385,7 +409,8 @@ class RouteListView(APIView):
 
 
 class RouteDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    # Route details are public so clients can view a route before logging in.
+    permission_classes = [AllowAny]
 
     @extend_schema(
         summary='Get Route by ID',
