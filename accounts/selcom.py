@@ -55,6 +55,17 @@ def _auth_headers(signed_fields, payload):
     }
 
 
+def _first_data_item(data):
+    items = data.get('data')
+    if isinstance(items, list) and items:
+        first = items[0]
+        if isinstance(first, dict):
+            return first
+    if isinstance(items, dict):
+        return items
+    return {}
+
+
 def _parse_response(resp, endpoint, payload):
     try:
         data = resp.json()
@@ -63,8 +74,19 @@ def _parse_response(resp, endpoint, payload):
 
     resultcode = str(data.get('resultcode', '')).strip()
     result = str(data.get('result', '')).strip().upper()
-    completed = resultcode == '000' or result == 'SUCCESS'
-    in_progress = resultcode in ('111', '927') or result in ('INPROGRESS', 'INPROGRESS', 'PENDING')
+    item = _first_data_item(data) if isinstance(data, dict) else {}
+    payment_status = str(item.get('payment_status') or data.get('payment_status') or '').strip().upper()
+
+    completed = (
+        resultcode == '000'
+        and result in ('SUCCESS', 'COMPLETED')
+        and payment_status in ('', 'COMPLETED', 'SUCCESS')
+    ) or payment_status in ('COMPLETED', 'SUCCESS')
+    in_progress = (
+        resultcode in ('111', '927')
+        or result in ('INPROGRESS', 'PENDING')
+        or payment_status in ('PENDING', 'INPROGRESS')
+    ) and not completed
 
     if completed:
         normalized_status = 'success'
@@ -80,7 +102,14 @@ def _parse_response(resp, endpoint, payload):
         'message': str(data.get('message') or data.get('result') or resp.reason or ''),
         'resultcode': resultcode,
         'result': result,
-        'reference': str(data.get('reference') or ''),
+        'reference': str(data.get('reference') or item.get('reference') or ''),
+        'transid': str(data.get('transid') or item.get('transid') or ''),
+        'order_id': str(item.get('order_id') or payload.get('order_id') or ''),
+        'payment_status': payment_status,
+        'payment_token': str(item.get('payment_token') or ''),
+        'gateway_buyer_uuid': str(item.get('gateway_buyer_uuid') or ''),
+        'payment_gateway_url': str(item.get('payment_gateway_url') or ''),
+        'qr': str(item.get('qr') or ''),
         'raw': data,
         'http_status': resp.status_code,
         'endpoint': endpoint,
@@ -94,6 +123,13 @@ def _request(method, path, payload, signed_fields):
     try:
         if method == 'GET':
             resp = requests.get(
+                url,
+                params=payload,
+                headers=headers,
+                timeout=getattr(settings, 'SELCOM_TIMEOUT', 30),
+            )
+        elif method == 'DELETE':
+            resp = requests.delete(
                 url,
                 params=payload,
                 headers=headers,
@@ -116,6 +152,13 @@ def _request(method, path, payload, signed_fields):
             'resultcode': '',
             'result': '',
             'reference': '',
+            'transid': '',
+            'order_id': str(payload.get('order_id') or ''),
+            'payment_status': '',
+            'payment_token': '',
+            'gateway_buyer_uuid': '',
+            'payment_gateway_url': '',
+            'qr': '',
             'raw': {},
             'http_status': 0,
             'endpoint': url,
@@ -136,6 +179,11 @@ def generate_selcom_transid(prefix='WAL'):
     return f'{prefix}{uuid.uuid4().hex[:16].upper()}'
 
 
+def generate_selcom_order_id(prefix='ORD'):
+    # Selcom order_id must be unique per vendor.
+    return f'{prefix}{uuid.uuid4().hex[:20].upper()}'
+
+
 def _msisdn(phone_number):
     return str(phone_number).strip().replace('+', '')
 
@@ -144,13 +192,98 @@ def _amount(value):
     return str(int(Decimal(str(value))))
 
 
-def send_collection_to_selcom(*, transid, amount, msisdn, utilityref=None):
-    """Wallet Pull Funds (Push USSD).
+def create_checkout_order_minimal(*, order_id, amount, buyer_name, buyer_phone, buyer_email='',
+                                  buyer_remarks='Wallet top up', merchant_remarks='Bus wallet top up',
+                                  no_of_items=1, currency='TZS', webhook=None, redirect_url=None,
+                                  cancel_url=None):
+    """Create a Selcom Checkout order (minimal). Required before wallet-payment."""
+    if not selcom_is_configured():
+        return {
+            'success': False, 'completed': False, 'status': 'skipped',
+            'message': 'Selcom is not configured.', 'raw': {},
+            'order_id': str(order_id),
+        }
 
-    This triggers a PIN prompt on the customer's phone. A successful response
-    only means the push was accepted; the money is actually debited after the
-    customer enters PIN and Selcom sends a C2B notification.
-    """
+    payload = {
+        'vendor': str(settings.SELCOM_VENDOR),
+        'order_id': str(order_id),
+        'buyer_email': str(buyer_email or f'{_msisdn(buyer_phone)}@example.com'),
+        'buyer_name': str(buyer_name or 'Wallet Customer'),
+        'buyer_phone': _msisdn(buyer_phone),
+        'amount': int(Decimal(str(amount))),
+        'currency': str(currency),
+        'buyer_remarks': str(buyer_remarks),
+        'merchant_remarks': str(merchant_remarks),
+        'no_of_items': int(no_of_items),
+    }
+    # Optional fields only when provided.
+    if webhook:
+        payload['webhook'] = str(webhook)
+    if redirect_url:
+        payload['redirect_url'] = str(redirect_url)
+    if cancel_url:
+        payload['cancel_url'] = str(cancel_url)
+
+    signed_fields = 'vendor,order_id,buyer_email,buyer_name,buyer_phone,amount,currency,buyer_remarks,merchant_remarks,no_of_items'
+    path = getattr(settings, 'SELCOM_CREATE_ORDER_PATH', '/v1/checkout/create-order-minimal')
+    result = _request('POST', path, payload, signed_fields)
+    # Order creation is "successful" when Selcom returns 000/SUCCESS.
+    if result.get('resultcode') == '000' or str(result.get('result', '')).upper() == 'SUCCESS':
+        result['success'] = True
+        result['completed'] = True
+        result['status'] = 'success'
+    return result
+
+
+def process_wallet_payment(*, transid, order_id, msisdn):
+    """Trigger USSD wallet pull for an existing checkout order."""
+    if not selcom_is_configured():
+        return {
+            'success': False, 'completed': False, 'status': 'skipped',
+            'message': 'Selcom is not configured.', 'raw': {},
+            'order_id': str(order_id), 'transid': str(transid),
+        }
+
+    payload = {
+        'transid': str(transid),
+        'order_id': str(order_id),
+        'msisdn': _msisdn(msisdn),
+    }
+    signed_fields = 'transid,order_id,msisdn'
+    path = getattr(settings, 'SELCOM_WALLET_PAYMENT_PATH', '/v1/checkout/wallet-payment')
+    return _request('POST', path, payload, signed_fields)
+
+
+def query_checkout_order_status(order_id):
+    """Query checkout order status by order_id."""
+    if not selcom_is_configured():
+        return {
+            'success': False, 'completed': False, 'status': 'skipped',
+            'message': 'Selcom is not configured.', 'raw': {},
+            'order_id': str(order_id),
+        }
+    payload = {'order_id': str(order_id)}
+    path = getattr(settings, 'SELCOM_ORDER_STATUS_PATH', '/v1/checkout/order-status')
+    result = _request('GET', path, payload, 'order_id')
+    # For order status, payment_status is authoritative.
+    payment_status = str(result.get('payment_status') or '').upper()
+    if payment_status == 'COMPLETED':
+        result['success'] = True
+        result['completed'] = True
+        result['status'] = 'success'
+    elif payment_status in ('PENDING', 'INPROGRESS'):
+        result['success'] = True
+        result['completed'] = False
+        result['status'] = 'inprogress'
+    elif payment_status in ('FAILED', 'CANCELLED', 'USERCANCELLED', 'REJECTED', 'EXPIRED'):
+        result['success'] = False
+        result['completed'] = False
+        result['status'] = 'failed'
+    return result
+
+
+def send_collection_to_selcom(*, transid, amount, msisdn, utilityref=None):
+    """Legacy wallet pull endpoint (kept for compatibility)."""
     if not selcom_is_configured():
         return {
             'success': False,

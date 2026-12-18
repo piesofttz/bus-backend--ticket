@@ -147,39 +147,66 @@ class WalletSelcomTopupTests(TestCase):
         self.client.force_authenticate(user=self.user)
 
     @staticmethod
-    def _push_result():
+    def _order_result():
+        return {
+            'success': True,
+            'completed': True,
+            'status': 'success',
+            'message': 'Order created',
+            'reference': 'ORDERREF123',
+            'resultcode': '000',
+            'result': 'SUCCESS',
+            'payment_token': 'TOKEN123',
+            'gateway_buyer_uuid': 'BUYER123',
+            'raw': {'resultcode': '000', 'result': 'SUCCESS', 'data': [{'payment_token': 'TOKEN123'}]},
+            'http_status': 200,
+        }
+
+    @staticmethod
+    def _payment_result():
         return {
             'success': True,
             'completed': False,
             'status': 'inprogress',
-            'message': 'Push USSD sent',
-            'reference': 'REF123456',
-            'raw': {'resultcode': '111', 'result': 'INPROGRESS'},
+            'message': 'USSD push sent',
+            'reference': 'PAYREF123',
+            'resultcode': '111',
+            'result': 'PENDING',
+            'raw': {'resultcode': '111', 'result': 'PENDING'},
             'http_status': 200,
         }
 
     def _deposit(self):
-        with patch('accounts.wallet.send_collection_to_selcom', return_value=self._push_result()):
-            return self.client.post('/api/auth/wallet/deposit/', {
+        with patch('accounts.wallet.create_checkout_order_minimal', return_value=self._order_result()) as create_order, \
+             patch('accounts.wallet.process_wallet_payment', return_value=self._payment_result()) as wallet_payment:
+            resp = self.client.post('/api/auth/wallet/deposit/', {
                 'phone_number': '+255750303433',
                 'amount': '1000',
             }, format='json')
+        return resp, create_order, wallet_payment
 
-    def test_deposit_triggers_selcom_and_waits_for_confirmation(self):
-        resp = self._deposit()
+    def test_deposit_triggers_selcom_checkout_and_waits_for_confirmation(self):
+        resp, create_order, wallet_payment = self._deposit()
         self.assertEqual(resp.status_code, 200)
+        self.assertTrue(create_order.called)
+        self.assertTrue(wallet_payment.called)
         tx = WalletTransaction.objects.get(pk=resp.data['transaction']['id'])
         self.assertEqual(tx.status, 'pending')
+        self.assertEqual(tx.metadata['source'], 'selcom_checkout')
+        self.assertTrue(tx.metadata['order_id'])
+        self.assertTrue(tx.metadata['transid'])
+        self.assertEqual(resp.data['selcom']['order_id'], tx.metadata['order_id'])
+        self.assertEqual(resp.data['selcom']['transid'], tx.metadata['transid'])
         self.assertEqual(AgentWallet.objects.get(pk=tx.wallet_id).balance, Decimal('0.00'))
 
     def test_selcom_callback_credits_wallet_once(self):
-        resp = self._deposit()
-        transid = resp.data['selcom']['transid']
+        resp, _, _ = self._deposit()
+        order_id = resp.data['selcom']['order_id']
         callback = {
-            'transid': transid,
-            'resultcode': '000',
-            'result': 'SUCCESS',
-            'reference': 'REF123456',
+            'order_id': order_id,
+            'payment_status': 'COMPLETED',
+            'transid': resp.data['selcom']['transid'],
+            'reference': 'PAYREF123',
         }
 
         first = self.client.post('/api/payments/callback/selcom/', callback, format='json')
@@ -193,20 +220,22 @@ class WalletSelcomTopupTests(TestCase):
         self.assertEqual(AgentWallet.objects.get(phone_number='+255750303433').balance, Decimal('1000.00'))
 
     def test_status_query_credits_wallet(self):
-        resp = self._deposit()
-        transid = resp.data['selcom']['transid']
+        resp, _, _ = self._deposit()
+        order_id = resp.data['selcom']['order_id']
         confirmed = {
             'success': True,
             'completed': True,
             'status': 'success',
             'resultcode': '000',
             'result': 'SUCCESS',
-            'reference': 'REF123456',
-            'raw': {'resultcode': '000', 'result': 'SUCCESS'},
+            'payment_status': 'COMPLETED',
+            'reference': 'PAYREF123',
+            'order_id': order_id,
+            'raw': {'resultcode': '000', 'result': 'SUCCESS', 'data': [{'payment_status': 'COMPLETED', 'order_id': order_id}]},
             'http_status': 200,
         }
-        with patch('accounts.wallet.query_selcom_transaction', return_value=confirmed):
-            status_resp = self.client.get('/api/auth/wallet/deposit/status/', {'transid': transid})
+        with patch('accounts.wallet.query_checkout_order_status', return_value=confirmed):
+            status_resp = self.client.get('/api/auth/wallet/deposit/status/', {'order_id': order_id})
 
         self.assertEqual(status_resp.status_code, 200)
         self.assertTrue(status_resp.data['credited'])

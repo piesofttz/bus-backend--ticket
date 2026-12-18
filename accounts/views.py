@@ -676,7 +676,7 @@ class AgentWalletDepositView(APIView):
     @extend_schema(
         summary='Top up Wallet (real money via Selcom)',
         description=(
-            'Triggers Selcom Wallet Pull Funds (Push USSD) to the phone number. '
+            'Creates a Selcom checkout order and triggers Wallet Pull (USSD push) to the phone number. '
             'The customer enters their PIN on the phone. The wallet balance is credited '
             'only after Selcom confirms the payment (via callback or /wallet/deposit/status/).'
         ),
@@ -709,11 +709,14 @@ class AgentWalletDepositView(APIView):
         except Exception as e:
             return Response({'error': f'Could not start wallet top-up: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
 
+        meta = tx.metadata or {}
         selcom_data = {
             'status': selcom_result.get('status'),
             'message': selcom_result.get('message'),
             'reference': selcom_result.get('reference'),
-            'transid': (tx.metadata or {}).get('transid'),
+            'order_id': meta.get('order_id') or selcom_result.get('order_id'),
+            'transid': meta.get('transid') or selcom_result.get('transid'),
+            'payment_status': selcom_result.get('payment_status'),
             'http_status': selcom_result.get('http_status'),
         }
         if not selcom_result.get('success'):
@@ -724,7 +727,7 @@ class AgentWalletDepositView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         return Response({
-            'message': 'Push USSD sent. Waiting for PIN confirmation on the phone.',
+            'message': 'USSD push sent. Waiting for PIN confirmation on the phone.',
             'wallet': AgentWalletSerializer(wallet).data,
             'transaction': WalletTransactionSerializer(tx).data,
             'selcom': selcom_data,
@@ -738,9 +741,10 @@ class AgentWalletDepositStatusView(APIView):
         summary='Check / confirm wallet top-up',
         description=(
             'Query Selcom for a wallet top-up transaction and credit the wallet when confirmed. '
-            'Use the transid returned by the deposit endpoint.'
+            'Use order_id (preferred) or transid returned by the deposit endpoint.'
         ),
         parameters=[
+            OpenApiParameter(name='order_id', type=str, description='Order ID returned by the deposit endpoint (preferred)', required=False),
             OpenApiParameter(name='transid', type=str, description='Transaction ID returned by the deposit endpoint', required=False),
             OpenApiParameter(name='reference', type=str, description='Selcom reference', required=False),
         ],
@@ -756,16 +760,18 @@ class AgentWalletDepositStatusView(APIView):
         tags=['Wallet'],
     )
     def get(self, request):
+        order_id = request.query_params.get('order_id', '').strip()
         transid = request.query_params.get('transid', '').strip()
         reference = request.query_params.get('reference', '').strip()
-        if not transid and not reference:
+        if not order_id and not transid and not reference:
             return Response(
-                {'error': 'transid or reference query parameter is required.'},
+                {'error': 'order_id, transid, or reference query parameter is required.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         try:
             wallet, credited = confirm_wallet_topup(
+                order_id=order_id or None,
                 transid=transid or None,
                 reference=reference or None,
             )
@@ -871,14 +877,15 @@ def payment_callback_view(request, provider):
     booking_id = data.get('booking_id')
     ticket_number = data.get('ticket_number')
 
-    # Selcom C2B notification for a wallet top-up has no booking attached.
+    # Selcom notification for a wallet top-up has no booking attached.
     if not booking_id and not ticket_number:
-        wallet_transid = data.get('transid') or data.get('reference')
+        wallet_transid = data.get('transid') or data.get('reference') or data.get('order_id')
         if wallet_transid:
             try:
                 wallet, credited = confirm_wallet_topup(
+                    order_id=str(data.get('order_id')) if data.get('order_id') else None,
                     transid=str(data.get('transid')) if data.get('transid') else None,
-                    reference=str(wallet_transid),
+                    reference=str(data.get('reference') or data.get('transid') or data.get('order_id')),
                     result=data,
                 )
             except ValueError:

@@ -135,6 +135,11 @@ SELCOM_API_KEY = os.environ.get('SELCOM_API_KEY', 'SW00268841-403deaaa6f51f5237d
 SELCOM_API_SECRET = os.environ.get('SELCOM_API_SECRET', 'wuFpb9-9QevVv-XVRdiA-1xL4QB-pvC8JN-hsLcNF')
 SELCOM_VENDOR = os.environ.get('SELCOM_VENDOR', 'SW00268841')
 SELCOM_PIN = os.environ.get('SELCOM_PIN', '')
+# Checkout (wallet top-up) endpoints - preferred by Selcom
+SELCOM_CREATE_ORDER_PATH = os.environ.get('SELCOM_CREATE_ORDER_PATH', '/v1/checkout/create-order-minimal')
+SELCOM_WALLET_PAYMENT_PATH = os.environ.get('SELCOM_WALLET_PAYMENT_PATH', '/v1/checkout/wallet-payment')
+SELCOM_ORDER_STATUS_PATH = os.environ.get('SELCOM_ORDER_STATUS_PATH', '/v1/checkout/order-status')
+# Legacy / other endpoints
 SELCOM_COLLECTION_PATH = os.environ.get('SELCOM_COLLECTION_PATH', '/v1/wallet/pushussd')
 SELCOM_COLLECTION_UTILITYREF = os.environ.get('SELCOM_COLLECTION_UTILITYREF', 'BUS_TICKET_FEE')
 SELCOM_C2B_QUERY_PATH = os.environ.get('SELCOM_C2B_QUERY_PATH', '/v1/c2b/query-status')
